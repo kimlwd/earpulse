@@ -1,0 +1,80 @@
+name: Refresh Earpulse public data
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # UTC, after the daily 09:00 Beijing collection and later retries
+    - cron: '16,46 1 * * *'
+    - cron: '23 3,6,10,14 * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate public snapshots and assemble the mobile fallback
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request
+          from pathlib import Path
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def read(path):
+              url = 'https://earpulse-cn-hub.wavyape130.chatgpt.site/api/' + path
+              for attempt in range(3):
+                  try:
+                      with urllib.request.build_opener(NoRedirect).open(url, timeout=40) as r:
+                          return json.load(r)
+                  except Exception:
+                      if attempt == 2:
+                          raise
+                      time.sleep(5)
+
+          def encode(value):
+              return json.dumps(value, ensure_ascii=False, separators=(',', ':')).replace('<', r'\u003c')
+
+          page = Path('index.html').read_text()
+          marker = 'id="public-records">'
+          start = page.index(marker) + len(marker)
+          end = page.index('</script>', start)
+          data = json.loads(page[start:end])
+          feed = read('public-feed')
+          outreach = read('outreach')
+          def keys(feed):
+              return {(r['item']['id'], r['time']) for r in feed['rows']}
+          old = data['snapshot']
+          assert keys(old) <= keys(feed)
+          assert {r['run'] for r in old['runs']} <= {r['run'] for r in feed['runs']}
+          assert max(r['time'] for r in feed['runs']) >= max(r['time'] for r in old['runs'])
+          assert isinstance(outreach['entries'], list)
+          assert all(type(x['version']) is int and type(x['active']) is bool for x in outreach['entries'])
+          data['snapshot'] = feed
+          output = Path('dist')
+          output.mkdir(exist_ok=True)
+          (output / 'index.html').write_text(page[:start]+encode(data)+page[end:])
+          (output / 'intel.json').write_text(encode(feed))
+          (output / 'shared.json').write_text(encode({'entries':outreach['entries']}))
+          print('Validated records:',len(keys(feed)), 'batches:',len(feed['runs']), 'entries:',len(outreach['entries']))
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v4
