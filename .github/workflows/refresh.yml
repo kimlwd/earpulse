@@ -4,9 +4,9 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    # UTC, after the daily 09:00 Beijing collection and later retries
-    - cron: '16,46 1 * * *'
-    - cron: '23 3,6,10,14 * * *'
+    # UTC. Allow for delayed scheduled starts. Collection remains at 09:00 Beijing.
+    - cron: '17,47 0-5,20-23 * * *'
+    - cron: '23 6,10,14,18 * * *'
 permissions:
   contents: read
   pages: write
@@ -27,14 +27,20 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate public snapshots and assemble the mobile fallback
+        id: assemble
         run: |
           python3 - <<'PY'
-          import json, time, urllib.request
+          import json, time, urllib.request, os, hashlib
           from pathlib import Path
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args):
                   return None
+
+          public = 'https://kimlwd.github.io/earpulse/'
+          def published(path):
+              with urllib.request.build_opener(NoRedirect).open(public + path, timeout=15) as r:
+                  return r.read()
 
           def read(path):
               url = 'https://earpulse-cn-hub.wavyape130.chatgpt.site/api/' + path
@@ -71,10 +77,55 @@ jobs:
           (output / 'index.html').write_text(page[:start]+encode(data)+page[end:])
           (output / 'intel.json').write_text(encode(feed))
           (output / 'shared.json').write_text(encode({'entries':outreach['entries']}))
+          files = ['index.html', 'intel.json', 'shared.json']
+          def digest(name):
+              return hashlib.sha256((output / name).read_bytes()).hexdigest()
+          manifest = {'batch':max(feed['runs'], key=lambda r:r['time'])['run'],
+                      'files':{name:digest(name) for name in files}}
+          (output / 'version.json').write_text(encode(manifest))
+          deploy = True
+          if os.environ.get('GITHUB_EVENT_NAME') == 'schedule':
+              try:
+                  prior = json.loads(published('version.json?t='+str(int(time.time()))))
+                  deploy = prior != manifest
+              except Exception:
+                  pass
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as results:
+              print('deploy='+str(deploy).lower(), file=results)
+          print('Batch:',manifest['batch'],'deploy:',deploy)
           print('Validated records:',len(keys(feed)), 'batches:',len(feed['runs']), 'entries:',len(outreach['entries']))
           PY
       - uses: actions/upload-pages-artifact@v3
+        if: steps.assemble.outputs.deploy == 'true'
         with:
           path: dist
       - id: deployment
+        if: steps.assemble.outputs.deploy == 'true'
         uses: actions/deploy-pages@v4
+
+      - name: Check the public homepage and same-origin data after publication
+        if: steps.assemble.outputs.deploy == 'true'
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, time, urllib.request
+          from pathlib import Path
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          expected = json.loads(Path('dist/version.json').read_text())
+          for attempt in range(7):
+              try:
+                  for name, digest in expected['files'].items():
+                      path = '' if name == 'index.html' else name
+                      url = 'https://kimlwd.github.io/earpulse/' + path
+                      req = urllib.request.Request(url, headers={'Cache-Control':'no-cache'})
+                      with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as r:
+                          if hashlib.sha256(r.read()).hexdigest() != digest:
+                              raise RuntimeError('Outdated file: '+name)
+                  print('Verified live snapshot:', expected['batch'])
+                  break
+              except Exception:
+                  if attempt == 6:
+                      raise
+                  time.sleep(15)
+          PY
